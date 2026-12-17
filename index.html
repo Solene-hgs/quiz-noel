@@ -176,7 +176,7 @@ body.phone{overflow:hidden}
    ===================================================================== */
 
 const CONFIG = {
-  blurSeconds: 15,      // durée du défloutage (= temps pour répondre)
+  blurSeconds: 20,      // durée du défloutage (= temps pour répondre), toujours respectée en entier
   revealSeconds: 30,    // durée du reveal
   maxPoints: 1000,      // bonne réponse instantanée
   minPoints: 500,       // bonne réponse à la dernière seconde
@@ -348,11 +348,7 @@ const Host = {
       this.answers.set(pid, { c, ms: performance.now() - this.qStart });
       this.send(pid, { t: 'ack', c });
       this.updateAnswerCount();
-      const active = [...this.players.values()].filter(p => p.connected).length;
-      if (active > 0 && this.answers.size >= active) {
-        clearTimeout(this.earlyT);
-        this.earlyT = setTimeout(() => { if (this.phase === 'question') this.reveal(); }, 900);
-      }
+      // pas de reveal anticipé : on attend toujours la fin du timer, même si tout le monde a répondu
     }
   },
   sendStateTo(pid){
@@ -556,7 +552,7 @@ const Host = {
         <div class="choices">${q.choices.map((c, i) => `<div class="tile c${i}"><span class="sh">${SHAPES[i]}</span>${esc(c)}</div>`).join('')}</div>
       </div>`;
     const img = $('#photo'), stage = $('#stage');
-    const maxBlur = () => Math.max(30, stage.clientHeight * 0.09);
+    const maxBlur = () => Math.max(14, stage.clientHeight * 0.045);   // flou de départ plus léger
     img.style.filter = `blur(${maxBlur()}px)`;
     img.src = q.url;
     try { await img.decode(); } catch(e){}
@@ -568,7 +564,7 @@ const Host = {
     const tick = () => {
       if (this.phase !== 'question') return;
       const t = Math.min(1, (performance.now() - this.qStart) / dur);
-      img.style.filter = `blur(${(2 + (maxBlur() - 2) * Math.pow(1 - t, 1.6)).toFixed(1)}px)`;
+      img.style.filter = `blur(${(maxBlur() * Math.pow(1 - t, 1.2)).toFixed(1)}px)`;   // net à la fin du timer
       bar.style.width = ((1 - t) * 100) + '%';
       clock.textContent = Math.ceil((1 - t) * this.cfg.blur);
       if (t >= 1) return this.reveal();
