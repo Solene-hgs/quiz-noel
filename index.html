@@ -561,16 +561,18 @@ const Host = {
     this.qStart = performance.now();
     this.broadcast(this.questionMsg());
     const dur = this.cfg.blur * 1000, clock = $('#clock'), bar = $('#tbar');
-    const tick = () => {
-      if (this.phase !== 'question') return;
+    const draw = () => {
+      if (this.phase !== 'question') return false;
       const t = Math.min(1, (performance.now() - this.qStart) / dur);
       img.style.filter = `blur(${(maxBlur() * Math.pow(1 - t, 1.2)).toFixed(1)}px)`;   // net à la fin du timer
       bar.style.width = ((1 - t) * 100) + '%';
       clock.textContent = Math.ceil((1 - t) * this.cfg.blur);
-      if (t >= 1) return this.reveal();
-      this.raf = requestAnimationFrame(tick);
+      if (t >= 1) { this.reveal(); return false; }
+      return true;
     };
+    const tick = () => { if (draw()) this.raf = requestAnimationFrame(tick); };
     this.raf = requestAnimationFrame(tick);
+    this.tickIv = setInterval(draw, 250);   // le timer avance même si l'animation est mise en pause par le navigateur
   },
 
   /* ---------- reveal ---------- */
@@ -646,7 +648,7 @@ const Host = {
     this.paused = !this.paused;
     const b = $('#pause'); if (b) b.textContent = this.paused ? '▶' : '⏸';
   },
-  stopTimers(){ cancelAnimationFrame(this.raf); clearInterval(this.revealIv); clearTimeout(this.earlyT); },
+  stopTimers(){ cancelAnimationFrame(this.raf); clearInterval(this.tickIv); clearInterval(this.revealIv); clearTimeout(this.earlyT); },
   next(){
     if (this.phase === 'lobby') { if ([...this.players.values()].some(p => p.connected)) this.startGame(); }
     else if (this.phase === 'question') this.reveal();
