@@ -225,6 +225,11 @@ const BUILTIN_PHOTOS = [
 ];
 
 const $ = (s, r = document) => r.querySelector(s);
+/* Serveurs utilisés pour relier les téléphones à la télé (plusieurs, pour les réseaux difficiles). */
+const PEER_OPTS = { config: { iceServers: [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+] } };
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const store = {
   get(k){ try { return localStorage.getItem(k); } catch(e){ return null; } },
@@ -281,7 +286,7 @@ const Host = {
   startPeer(forceNew){
     const id = (!forceNew && store.get('pq-host')) || ('noelquiz-' + rand(8));
     store.set('pq-host', id);
-    const peer = new Peer(id);
+    const peer = new Peer(id, PEER_OPTS);
     this.peer = peer;
     peer.on('open', pid => { this.hostId = pid; this.idTries = 0; net(''); this.updateJoinUI(); });
     peer.on('connection', conn => this.onConn(conn));
@@ -678,12 +683,13 @@ const Host = {
 
 /* ============================ JOUEUR (téléphone) ============================ */
 const Player = {
-  pid: store.get('pq-pid') || ('p' + rand(10)),
+  // identifiant propre à chaque onglet/téléphone (deux joueurs ne peuvent jamais partager le même)
+  pid: (() => { let id = null; try { id = sessionStorage.getItem('pq-pid'); } catch(e){}
+    if (!id) { id = 'p' + rand(12); try { sessionStorage.setItem('pq-pid', id); } catch(e){} } return id; })(),
   name: store.get('pq-name') || '',
   peer: null, conn: null, hostId: '', joined: false, retry: 0, rt: 0, q: null, answered: false,
 
   init(hostId){
-    store.set('pq-pid', this.pid);
     this.hostId = hostId;
     document.body.classList.add('phone');
     this.renderJoin();
@@ -715,7 +721,7 @@ const Player = {
   connect(){
     clearTimeout(this.rt); this.rt = 0;
     if (!this.peer || this.peer.destroyed) {
-      const peer = new Peer();
+      const peer = new Peer(PEER_OPTS);
       this.peer = peer;
       peer.on('open', () => this.openConn());
       peer.on('disconnected', () => { if (this.peer === peer) this.scheduleRetry(); });
@@ -744,6 +750,7 @@ const Player = {
   },
   scheduleRetry(){
     if (this.rt) return;
+    if (this.retry >= 3) net('Connexion difficile… Connecte-toi au wifi de la maison puis patiente.');
     const delay = Math.min(1000 * (1 + this.retry++), 5000);
     this.rt = setTimeout(() => { this.rt = 0; this.connect(); }, delay);
   },
