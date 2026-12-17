@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <meta name="theme-color" content="#0d1b2a">
 <title>Qui est-ce ? – Le quiz photo de Noël</title>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <style>
 :root{
@@ -171,7 +171,7 @@ body.phone{overflow:hidden}
    Qui est-ce ? — quiz photo de Noël
    - Ouvrir la page sans paramètre  -> écran TV (hôte)
    - Ouvrir la page avec ?join=XXXX -> écran téléphone (joueur)
-   Les téléphones se connectent directement à la TV (WebRTC / PeerJS).
+   Les téléphones et la TV communiquent via un serveur de messages public (MQTT).
    Les photos restent sur l'ordinateur de la TV : elles ne sont jamais envoyées.
    ===================================================================== */
 
@@ -225,13 +225,14 @@ const BUILTIN_PHOTOS = [
 ];
 
 const $ = (s, r = document) => r.querySelector(s);
-/* Serveurs utilisés pour relier les téléphones à la télé (plusieurs, pour les réseaux difficiles). */
-const PEER_OPTS = { config: { iceServers: [
-  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] },
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  // serveurs relais de PeerJS : indispensables quand la connexion directe est impossible (4G, VPN, box stricte)
-  { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' },
-], sdpSemantics: 'unified-plan' } };
+/* Les téléphones et la télé s'échangent des messages via un serveur public gratuit (MQTT sur une
+   connexion web classique) : ça passe en wifi, en 4G et derrière un VPN. Deux serveurs, au cas où. */
+const BROKERS = ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt'];
+const TOPIC = 'quiz-noel-photo/v2/';
+const upTopic = room => TOPIC + room + '/up';
+const downTopic = (room, pid) => TOPIC + room + '/p/' + pid;
+const pack = o => JSON.stringify(o);
+const unpack = b => { try { return JSON.parse(typeof b === 'string' ? b : new TextDecoder().decode(b)); } catch(e) { return null; } };
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const store = {
   get(k){ try { return localStorage.getItem(k); } catch(e){ return null; } },
@@ -261,15 +262,14 @@ function makeQR(el, text, size){
 const Host = {
   photos: [],                 // {url, name}
   players: new Map(),         // pid -> {pid,name,score,streak,connected,lastResult}
-  conns: new Map(),           // pid -> DataConnection
   cfg: { blur: CONFIG.blurSeconds, reveal: CONFIG.revealSeconds, shuffle: true, extra: '' },
   qs: [], qi: -1, phase: 'setup', qStart: 0, answers: new Map(),
   raf: 0, revealIv: 0, revealLeft: 0, paused: false, earlyT: 0,
-  peer: null, hostId: null, idTries: 0,
+  client: null, hostId: null, broker: 0, sweepIv: 0,
 
   init(){
     this.photos = BUILTIN_PHOTOS.map(p => ({ url: p.src, name: p.name }));
-    this.startPeer();
+    this.startNet();
     this.renderSetup();
     document.addEventListener('keydown', e => {
       if (['INPUT','TEXTAREA'].includes(e.target.tagName)) return;
@@ -285,76 +285,70 @@ const Host = {
   fullscreen(){ try { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); } catch(e){} },
 
   /* ---------- réseau ---------- */
-  startPeer(forceNew){
-    const id = (!forceNew && store.get('pq-host')) || ('noelquiz-' + rand(8));
-    store.set('pq-host', id);
-    const peer = new Peer(id, PEER_OPTS);
-    this.peer = peer;
-    peer.on('open', pid => { this.hostId = pid; this.idTries = 0; net(''); this.updateJoinUI(); });
-    peer.on('connection', conn => this.onConn(conn));
-    peer.on('disconnected', () => {
-      if (peer.destroyed || this.peer !== peer) return;
-      net('Connexion au serveur perdue, reconnexion…');
-      setTimeout(() => { try { if (!peer.destroyed) peer.reconnect(); } catch(e){} }, 1500);
+  startNet(i = 0){
+    // même salle après un rechargement de la page : le QR code ne change pas
+    let room = store.get('pq-room'); if (!room) { room = 'salle-' + rand(10); store.set('pq-room', room); }
+    const url = BROKERS[i % BROKERS.length];
+    const client = mqtt.connect(url, { clientId: 'tv-' + rand(10), keepalive: 20, reconnectPeriod: 2000, connectTimeout: 8000, clean: true });
+    this.client = client;
+    let opened = false;
+    const fail = setTimeout(() => { if (!opened) { try { client.end(true); } catch(e){} this.startNet(i + 1); } }, 9000);
+    client.on('connect', () => {
+      opened = true; clearTimeout(fail);
+      this.broker = i % BROKERS.length; this.hostId = room;
+      client.subscribe(upTopic(room), { qos: 1 });
+      net(''); this.updateJoinUI();
     });
-    peer.on('error', err => {
-      console.warn('[peer]', err.type, err);
-      if (err.type === 'unavailable-id') {
-        // ID encore réservé (page rechargée) : on réessaie le même, puis un nouveau
-        peer.destroy(); this.idTries++;
-        net('Ouverture de la salle…');
-        setTimeout(() => this.startPeer(this.idTries > 4), 3000);
-      } else if (err.type === 'peer-unavailable') {
-        /* ignoré */
-      } else if (peer.destroyed) {
-        net('Problème réseau, nouvel essai…');
-        setTimeout(() => this.startPeer(), 3000);
-      }
-    });
+    client.on('message', (topic, payload) => { const d = unpack(payload); if (d) this.onMsg(d); });
+    client.on('offline', () => { if (opened) net('Connexion internet perdue, reconnexion…'); });
+    client.on('reconnect', () => { if (opened) net('Reconnexion…'); });
+    clearInterval(this.sweepIv);
+    this.sweepIv = setInterval(() => {   // un téléphone silencieux depuis 25 s est considéré comme parti
+      let changed = false; const now = Date.now();
+      for (const p of this.players.values()) if (p.connected && now - (p.seen || 0) > 25000) { p.connected = false; changed = true; }
+      if (changed) this.refreshPlayers();
+    }, 5000);
   },
-  joinUrl(){ return this.hostId ? baseUrl() + '?join=' + encodeURIComponent(this.hostId) : ''; },
+  joinUrl(){ return this.hostId ? baseUrl() + '?join=' + encodeURIComponent(this.hostId) + '&b=' + this.broker : ''; },
   updateJoinUI(){
     const q = $('#qr'); if (q && this.hostId) makeQR(q, this.joinUrl(), Math.min(360, Math.floor(window.innerHeight * 0.45)));
     const u = $('#url'); if (u) u.textContent = this.hostId ? this.joinUrl() : 'Ouverture de la salle…';
     const m = $('#miniqr'); if (m && this.hostId) makeQR(m, this.joinUrl(), 90);
   },
-  onConn(conn){
-    conn.on('data', d => this.onMsg(conn, d));
-    conn.on('close', () => {
-      const p = this.players.get(conn.pid);
-      if (p && this.conns.get(conn.pid) === conn) { p.connected = false; this.conns.delete(conn.pid); this.refreshPlayers(); }
-    });
-    conn.on('error', () => {});
-  },
-  send(pid, msg){ const c = this.conns.get(pid); if (c && c.open) { try { c.send(msg); } catch(e){} } },
-  broadcast(fn){ for (const pid of this.conns.keys()) this.send(pid, typeof fn === 'function' ? fn(pid) : fn); },
+  send(pid, msg){ if (this.client && this.hostId) { try { this.client.publish(downTopic(this.hostId, pid), pack(msg), { qos: 1 }); } catch(e){} } },
+  broadcast(fn){ for (const p of this.players.values()) if (p.connected) this.send(p.pid, typeof fn === 'function' ? fn(p.pid) : fn); },
   uniqueName(name, pid){
     const taken = n => [...this.players.values()].some(p => p.pid !== pid && p.name.toLowerCase() === n.toLowerCase());
     let n = name, i = 2; while (taken(n)) n = name + ' ' + (i++); return n;
   },
-  onMsg(conn, d){
+  onMsg(d){
     if (!d || typeof d !== 'object') return;
-    if (d.t === 'hello') {
+    const sender = String(d.pid || '').slice(0, 40); if (!sender) return;
+    const known = this.players.get(sender);
+    if (known) known.seen = Date.now();
+    if (d.t === 'ping') {
+      if (!known) this.send(sender, { t: 'who' });            // la télé a été rechargée : on redemande le prénom
+      else if (!known.connected) { known.connected = true; this.refreshPlayers(); this.sendStateTo(sender); }
+    } else if (d.t === 'bye') {
+      if (known && known.connected) { known.connected = false; this.refreshPlayers(); }
+    } else if (d.t === 'hello') {
       const pid = String(d.pid || '').slice(0, 40); if (!pid) return;
       const name = String(d.name || '').trim().slice(0, 20) || 'Joueur';
       let p = this.players.get(pid);
       if (!p) { p = { pid, name: this.uniqueName(name, pid), score: 0, streak: 0, connected: true, lastResult: null }; this.players.set(pid, p); }
       else if (p.name !== name) p.name = this.uniqueName(name, pid);
-      p.connected = true; conn.pid = pid;
-      const old = this.conns.get(pid);
-      this.conns.set(pid, conn);
-      if (old && old !== conn) { try { old.close(); } catch(e){} }
+      p.connected = true; p.seen = Date.now();
       this.send(pid, { t: 'welcome', name: p.name });
       this.sendStateTo(pid);
       this.refreshPlayers();
     } else if (d.t === 'answer') {
-      const pid = conn.pid;
+      const pid = sender; if (!known) return;
       if (!pid || this.phase !== 'question' || d.qi !== this.qi || this.answers.has(pid)) return;
       const c = d.c | 0; if (c < 0 || c > 3) return;
       this.answers.set(pid, { c, ms: performance.now() - this.qStart });
       this.send(pid, { t: 'ack', c });
       this.updateAnswerCount();
-      const active = [...this.players.values()].filter(p => p.connected && this.conns.has(p.pid)).length;
+      const active = [...this.players.values()].filter(p => p.connected).length;
       if (active > 0 && this.answers.size >= active) {
         clearTimeout(this.earlyT);
         this.earlyT = setTimeout(() => { if (this.phase === 'question') this.reveal(); }, 900);
@@ -689,10 +683,11 @@ const Player = {
   pid: (() => { let id = null; try { id = sessionStorage.getItem('pq-pid'); } catch(e){}
     if (!id) { id = 'p' + rand(12); try { sessionStorage.setItem('pq-pid', id); } catch(e){} } return id; })(),
   name: store.get('pq-name') || '',
-  peer: null, conn: null, hostId: '', joined: false, retry: 0, rt: 0, q: null, answered: false,
+  client: null, hostId: '', broker: 0, joined: false, welcomed: false, q: null, answered: false, pingIv: 0, waitT: 0,
 
   init(hostId){
     this.hostId = hostId;
+    this.broker = (parseInt(new URLSearchParams(location.search).get('b'), 10) || 0) % BROKERS.length;
     document.body.classList.add('phone');
     this.renderJoin();
     document.addEventListener('visibilitychange', () => { if (!document.hidden && this.joined) this.ensure(); });
@@ -721,46 +716,35 @@ const Player = {
   },
 
   connect(){
-    clearTimeout(this.rt); this.rt = 0;
-    if (!this.peer || this.peer.destroyed) {
-      const peer = new Peer(PEER_OPTS);
-      this.peer = peer;
-      peer.on('open', () => this.openConn());
-      peer.on('disconnected', () => { if (this.peer === peer) this.scheduleRetry(); });
-      peer.on('error', e => {
-        console.warn('[peer]', e.type, e);
-        if (e.type === 'peer-unavailable') net('Partie introuvable — vérifie que l\'écran de la télé est bien ouvert…');
-        else net('Reconnexion…');
-        this.scheduleRetry();
-      });
-    } else if (this.peer.disconnected) {
-      try { this.peer.reconnect(); } catch(e) { try { this.peer.destroy(); } catch(_){} }
-      this.scheduleRetry();
-    } else if (this.peer.open) this.openConn();
+    if (this.client) { if (!this.client.connected) try { this.client.reconnect(); } catch(e){} return; }
+    const up = upTopic(this.hostId);
+    const client = mqtt.connect(BROKERS[this.broker], {
+      clientId: 'tel-' + rand(10), keepalive: 20, reconnectPeriod: 2000, connectTimeout: 10000, clean: true,
+      will: { topic: up, payload: pack({ t: 'bye', pid: this.pid }), qos: 1 },
+    });
+    this.client = client;
+    client.on('connect', () => {
+      net('');
+      client.subscribe(downTopic(this.hostId, this.pid), { qos: 1 }, () => this.hello());
+    });
+    client.on('message', (topic, payload) => { const d = unpack(payload); if (d) this.onMsg(d); });
+    client.on('offline', () => net('Connexion perdue, reconnexion…'));
+    client.on('reconnect', () => net('Reconnexion…'));
+    clearInterval(this.pingIv);
+    this.pingIv = setInterval(() => this.send({ t: 'ping' }), 8000);
   },
-  openConn(){
-    if (this.conn && this.conn.open) return;
-    const conn = this.peer.connect(this.hostId, { reliable: true });
-    this.conn = conn;
-    conn.on('open', () => { this.retry = 0; net(''); conn.send({ t: 'hello', pid: this.pid, name: this.name }); });
-    conn.on('data', d => this.onMsg(d));
-    conn.on('close', () => { if (this.conn === conn) { this.conn = null; net('Connexion perdue, reconnexion…'); this.scheduleRetry(); } });
-    conn.on('error', () => { if (this.conn === conn) this.scheduleRetry(); });
-    setTimeout(() => {
-      if (this.conn === conn && !conn.open) { try { conn.close(); } catch(e){} this.conn = null; this.scheduleRetry(); }
-    }, 9000);
+  send(o){ if (this.client && this.client.connected) { this.client.publish(upTopic(this.hostId), pack({ ...o, pid: this.pid }), { qos: 1 }); return true; } return false; },
+  hello(){
+    this.send({ t: 'hello', name: this.name });
+    clearTimeout(this.waitT);
+    this.waitT = setTimeout(() => { if (!this.welcomed) { net('La télé ne répond pas… Vérifie que la salle est bien ouverte sur la télé.'); this.hello(); } }, 8000);
   },
-  scheduleRetry(){
-    if (this.rt) return;
-    if (this.retry >= 3) net('Connexion difficile… Connecte-toi au wifi de la maison puis patiente.');
-    const delay = Math.min(1000 * (1 + this.retry++), 5000);
-    this.rt = setTimeout(() => { this.rt = 0; this.connect(); }, delay);
-  },
-  ensure(){ if (!this.conn || !this.conn.open) this.connect(); },
+  ensure(){ if (!this.client || !this.client.connected) this.connect(); else this.send({ t: 'ping' }); },
 
   onMsg(d){
     if (!d || typeof d !== 'object') return;
-    if (d.t === 'welcome') { this.name = d.name; }
+    if (d.t === 'welcome') { this.name = d.name; this.welcomed = true; clearTimeout(this.waitT); net(''); }
+    else if (d.t === 'who') this.hello();
     else if (d.t === 'wait') this.screen('📺', `C'est bon ${this.name} !`, 'Regarde la télé, la partie va commencer');
     else if (d.t === 'q') { this.q = d; this.answered = false; this.renderChoices(); }
     else if (d.t === 'ack') this.renderSent(d.c);
@@ -775,10 +759,9 @@ const Player = {
   },
   answer(c){
     if (this.answered || !this.q) return;
-    if (!this.conn || !this.conn.open) { net('Pas connecté… réessaie dans une seconde'); this.ensure(); return; }
+    if (!this.send({ t: 'answer', qi: this.q.qi, c })) { net('Pas connecté… réessaie dans une seconde'); this.ensure(); return; }
     this.answered = true;
     try { navigator.vibrate && navigator.vibrate(30); } catch(e){}
-    this.conn.send({ t: 'answer', qi: this.q.qi, c });
     this.renderSent(c);
   },
   renderSent(c){
@@ -805,7 +788,7 @@ const Player = {
 /* ============================== démarrage ============================== */
 (function boot(){
   const join = new URLSearchParams(location.search).get('join');
-  if (typeof Peer === 'undefined') {
+  if (typeof mqtt === 'undefined') {
     app.innerHTML = `<div class="ph"><div class="big-emoji">📡</div><div class="pname">Impossible de charger le jeu</div><p>Vérifie la connexion internet puis recharge la page.</p></div>`;
     return;
   }
